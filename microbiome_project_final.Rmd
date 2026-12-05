@@ -1,0 +1,640 @@
+---
+title: "Gut microbiome across five countries: exploratory family-level analysis"
+output: html_document
+---
+
+# Research question and design
+
+How do family-level gut microbial profiles and relative-abundance distributions differ among the selected cohorts from **Austria, India, Jordan, Malawi, and Tanzania**? A focused description of the Jordanian cohort is given in the appendix.
+
+The compendium includes many runs from projects with repeated visits or potentially multiple specimens per person. Resolving participant identities and selecting one baseline specimen throughout those projects is beyond this analysis. We selected projects with approximately comparable numbers of available samples and an intended independent-sample design, ending with one project per country. A distinct run or SRS accession is **not** the proof of a distinct participant; the independence claim depends on each source project's participant-level documentation and was confirmed by manual inspection of the projects. The selection reduces one risk of pseudoreplication but makes country and project perfectly confounded. Throughout this report, a country contrast means a difference between the selected country–project cohorts; it does not isolate geography.
+
+# 1. Load and select cohorts
+
+```{r setup, message=FALSE}
+library(MicroBioMap)
+library(mia)
+library(vegan)
+cpd <- getCompendium()
+```
+
+The source object contains 4,680 taxon rows and 168,464 sample columns. We use its `counts` assay and `iso`, `project`, and taxonomic metadata.
+
+```{r select-projects}
+iso <- toupper(trimws(as.character(colData(cpd)$iso)))
+project_all <- toupper(trimws(as.character(colData(cpd)$project)))
+chosen_project <- c(
+  austria = "PRJNA390475", india = "PRJNA657036",
+  jordan = "PRJNA445932", malawi = "PRJEB3079",
+  tanzania = "PRJNA395034"
+)
+iso_to_country <- c(AT = "austria", IN = "india", JO = "jordan",
+                    MW = "malawi", TZ = "tanzania")
+country_all <- unname(iso_to_country[iso])
+keep_project <- !is.na(country_all) & !is.na(project_all) &
+  project_all == unname(chosen_project[country_all])
+analysis_data <- cpd[, keep_project]
+colData(analysis_data)$country <- country_all[keep_project]
+table(colData(analysis_data)$country, colData(analysis_data)$project)
+dim(analysis_data)
+```
+
+**Finding:** The selected projects contribute 51 Austria, 53 India, 40 Jordan, 114 Malawi, and 60 Tanzania runs (318 total). The project is unique to each country. **Next:** check whether a run corresponds to an independent participant; the metadata check below is only a first screen.
+
+```{r independence-screen}
+meta <- as.data.frame(colData(analysis_data))
+stopifnot(!anyDuplicated(colnames(analysis_data)))
+if ("srr" %in% names(meta)) {
+  table(duplicated(as.character(meta$srr)))
+}
+if ("srs" %in% names(meta)) {
+  id <- as.character(meta$srs)
+  repeated_srs <- !is.na(id) & nzchar(id) &
+    (duplicated(id) | duplicated(id, fromLast = TRUE))
+  table(meta$country, repeated_srs)
+  if (any(repeated_srs))
+    print(meta[repeated_srs, intersect(c("country", "project", "srs", "srr"), names(meta))])
+}
+```
+
+# 2. Family aggregation and quality control
+
+```{r family-aggregation}
+tax <- as.data.frame(rowData(analysis_data))
+ranks <- c("kingdom", "phylum", "class", "order",
+           "family", "genus", "species", "strain")
+sapply(tax[ranks], function(x) sum(!is.na(x) & trimws(as.character(x)) != ""))
+family_label <- tolower(trimws(as.character(rowData(analysis_data)$family)))
+valid_family <- !is.na(family_label) &
+  !(family_label %in% c("", "na", "n/a", "incertae sedis"))
+table(valid_family)
+family_all <- agglomerateByRank(analysis_data[valid_family, ],
+                                rank = "family", update.tree = FALSE)
+stopifnot(identical(colnames(analysis_data), colnames(family_all)))
+```
+
+**Finding.** Of 4,680 taxon rows, 4,049 have a usable family assignment; 631 are excluded. Species and strain assignments are scarce (25 and 5 rows). Aggregation made duplicated family labels unique. These are row counts, so we inspect retained **read counts** next.
+
+```{r family-retention}
+qc <- data.frame(
+  sample_id = colnames(analysis_data),
+  country = as.character(colData(analysis_data)$country),
+  project = as.character(colData(analysis_data)$project),
+  total_counts = colSums(assay(analysis_data, "counts")),
+  family_counts = colSums(assay(family_all, "counts"))
+)
+qc$family_fraction <- ifelse(qc$total_counts > 0,
+                             qc$family_counts / qc$total_counts, NA_real_)
+aggregate(cbind(total_counts, family_counts, family_fraction) ~ country,
+          qc, median)
+hist(qc$family_fraction, breaks = 40,
+     main = "Read retention by family assignment",
+     xlab = "Fraction of original counts retained")
+abline(v = 0.80, col = "red")
+```
+
+**Finding.** Median retention is 0.920 in Malawi, 0.968 in Austria, 0.988 in Tanzania, and about 0.999 in Jordan and India.
+
+**Next:** apply 0.80 retention threshold and check the sample counts.
+
+```{r quality-filter}
+qc$keep <- !is.na(qc$family_fraction) &
+  qc$family_fraction >= 0.80 & qc$family_counts > 0
+table(qc$country, qc$keep)
+family_data <- family_all[, qc$keep]
+stopifnot(identical(colnames(family_data), qc$sample_id[qc$keep]))
+aggregate(family_counts ~ country, qc[qc$keep, ], median)
+boxplot(log10(family_counts) ~ country, qc[qc$keep, ],
+        ylab = "Log10 family-level counts", las = 2)
+```
+
+**Finding.** The filter excludes one Austrian and seven Malawian samples, leaving **310**: Austria 50, India 53, Jordan 40, Malawi 107, Tanzania 60. Median retained depths are approximately 138,874, 259,308, 13,349, 1,564,154, and 9,722, respectively, in that country order. This large depth difference matters particularly for observed richness. **Next:** examine within-country richness and depth before deciding whether any low values reflect technical problems.
+
+# 3. Alpha diversity and low-richness diagnostics
+
+```{r alpha-diversity}
+family_data <- addAlpha(family_data, assay.type = "counts",
+                        index = c("observed_richness", "shannon_diversity"),
+                        detection = 0)
+alpha <- data.frame(
+  sample_id = colnames(family_data),
+  country = as.character(colData(family_data)$country),
+  project = as.character(colData(family_data)$project),
+  depth = colSums(assay(family_data, "counts")),
+  richness = as.numeric(colData(family_data)$observed_richness),
+  shannon = as.numeric(colData(family_data)$shannon_diversity)
+)
+aggregate(cbind(richness, shannon) ~ country, alpha, median)
+par(mfrow = c(1, 2))
+boxplot(richness ~ country, alpha, las = 2, ylab = "Observed families")
+boxplot(shannon ~ country, alpha, las = 2, ylab = "Shannon diversity")
+par(mfrow = c(1, 1))
+```
+
+**Finding.** Median observed richness: Austria 33.5, India 32, Jordan 23.5, Malawi 36, Tanzania 25. Median Shannon: Austria 2.215, India 1.116, Jordan 1.947, Malawi 1.885, Tanzania 1.416. These values describe these selected cohorts; raw richness is sensitive to sequencing depth. **Next:** identify unusually low-richness samples *within each country*, inspect their depth and composition, and keep the flags separate from exclusions.
+
+```{r low-richness-flags}
+# Tukey's lower fence within each country is a screening rule, not a QC verdict.
+low_fence <- tapply(alpha$richness, alpha$country, function(z) {
+  q <- quantile(z, c(0.25, 0.75), na.rm = TRUE)
+  unname(q[1] - 1.5 * (q[2] - q[1]))
+})
+alpha$low_richness_flag <- alpha$richness < low_fence[alpha$country]
+alpha$below_10k <- alpha$depth < 10000
+table(alpha$country, alpha$low_richness_flag)
+flagged <- alpha[alpha$low_richness_flag,
+                 c("sample_id", "country", "project", "depth",
+                   "richness", "shannon", "below_10k")]
+flagged <- flagged[order(flagged$country, flagged$richness), ]
+flagged
+plot(log10(alpha$depth), alpha$richness, col = as.integer(factor(alpha$country)),
+     pch = ifelse(alpha$low_richness_flag, 17, 16),
+     xlab = "Log10 retained family counts", ylab = "Observed families")
+legend("topleft", legend = sort(unique(alpha$country)),
+       col = seq_along(sort(unique(alpha$country))), pch = 16, cex = 0.8)
+```
+
+**Screening rule:** The lower fence is a descriptive within-cohort flag, not a significance test or an exclusion criterion. Very shallow samples can lose detectable families; deep but strongly dominated samples may reflect biological or technical differences. The decisions below use depth and composition, not the flag alone.
+
+```{r flagged-composition}
+counts <- assay(family_data, "counts")
+rel <- sweep(counts, 2, colSums(counts), "/")
+qc_index <- match(flagged$sample_id, qc$sample_id)
+flagged$family_fraction <- qc$family_fraction[qc_index]
+if (nrow(flagged)) {
+  flagged$top_family <- apply(rel[, flagged$sample_id, drop = FALSE], 2,
+                              function(x) as.character(rowData(family_data)$family[which.max(x)]))
+  flagged$top_percent <- round(100 * apply(rel[, flagged$sample_id,
+                                            drop = FALSE], 2, max), 1)
+}
+flagged
+```
+
+```{r exclude-extremely-shallow-sample}
+exclude_id <- "PRJNA445932_SRR6935973"
+
+stopifnot(exclude_id %in% colnames(family_data))
+family_data <- family_data[, colnames(family_data) != exclude_id]
+
+alpha <- alpha[match(colnames(family_data), alpha$sample_id), , drop = FALSE]
+stopifnot(identical(colnames(family_data), alpha$sample_id))
+
+table(alpha$country)
+```
+
+**Finding:** Four samples have unusually low richness within their cohort. We exclude the Jordanian sample with only 28 retained counts and three families because of its extreme lack of usable depth; it would also fail the later 10,000-count threshold. The Austrian sample has 19 families at 139,278 counts; the Malawian sample has 15 at 77,477 counts; and the Tanzanian sample has 13 at 11,209 counts. Malawi's and Tanzania's flagged samples are dominated by Streptococcaceae (94.5%) and Prevotellaceae (82.0%). The three other flags remain: unusual richness or dominance alone does not establish a technical failure.
+
+## 3.1 Depth standardization as a sensitivity check
+
+```{r alpha-10k}
+at_10k <- family_data[, alpha$depth >= 10000]
+table(colData(at_10k)$country)
+set.seed(1)
+at_10k <- addAlpha(at_10k, assay.type = "counts",
+                   index = "observed_richness", name = "richness_10k",
+                   sample = 10000L, niter = 10L)
+set.seed(1)
+at_10k <- addAlpha(at_10k, assay.type = "counts",
+                   index = "shannon_diversity", name = "shannon_10k",
+                   sample = 10000L, niter = 10L)
+aggregate(cbind(observed_richness, richness_10k,
+                shannon_diversity, shannon_10k) ~ country,
+          as.data.frame(colData(at_10k)), median)
+```
+
+**Finding.** The eligible samples have median richness after 10,000-count subsampling of Austria 32, India 29, Jordan 25, Malawi 28, Tanzania 25. Tanzania has only 24 eligible samples, versus 27 in Jordan. Comparisons before and after subsampling must use the *same eligible samples*; Jordan's overall 23.5 and eligible 25 cannot be interpreted as a gain from subsampling. Shannon medians on eligible samples change only modestly, though these data still confound country with project.
+
+**Next:** compare relative family profiles.
+
+# 4. Family profiles and ordination
+
+```{r composition}
+counts <- assay(family_data, "counts")
+rel <- sweep(counts, 2, colSums(counts), "/")
+country <- alpha$country
+stopifnot(identical(colnames(counts), alpha$sample_id))
+groups <- split(seq_len(ncol(counts)), country)
+prevalence <- sapply(groups, function(i) rowMeans(counts[, i, drop = FALSE] > 0))
+keep_family <- apply(prevalence >= 0.10, 1, any)
+sum(keep_family)
+families <- as.character(rowData(family_data)$family)
+top_overall <- head(order(rowMeans(rel), decreasing = TRUE), 10)
+mean_by_country <- sapply(groups, function(i)
+  rowMeans(rel[top_overall, i, drop = FALSE]))
+rownames(mean_by_country) <- families[top_overall]
+round(100 * mean_by_country, 1)
+```
+
+**Finding.** Profiles differ markedly across these project cohorts. India has high mean Enterobacteriaceae (60.8%); Malawi and Tanzania have high mean Prevotellaceae (26.0% and 60.4%). Family proportions are compositional, and a mean can be driven by a few highly abundant samples. A focused Jordanian summary is in Appendix A. **Next:** use the same balanced sample selection for exploratory ordinations.
+
+```{r ordination-input}
+eligible <- which(alpha$depth >= 10000)
+by_country <- split(eligible, alpha$country[eligible])
+set.seed(42)
+n_plot <- min(lengths(by_country))
+chosen <- unlist(lapply(by_country, sample, size = n_plot), use.names = FALSE)
+plot_counts <- counts[, chosen, drop = FALSE]
+plot_family <- rowSums(plot_counts > 0) >= 5
+X <- t(plot_counts[plot_family, , drop = FALSE])
+X <- X[rowSums(X) > 0, , drop = FALSE]
+group <- factor(alpha$country[match(rownames(X), alpha$sample_id)])
+relative <- sweep(X, 1, rowSums(X), "/")
+top10 <- names(sort(colMeans(relative), decreasing = TRUE))[1:10]
+cols <- setNames(rainbow(nlevels(group)), levels(group))
+table(group)
+```
+
+**Finding.** We balance the plotted samples at the smallest eligible group size, which was 24 in Tanzania in the supplied report. This plot subset does not define the differential abundance sample set. Family filtering changes the proportions; report it as a choice. **Next:** compare the three methods and check extreme points.
+
+```{r bray-ordination}
+bray <- vegan::vegdist(relative, method = "bray")
+bray_xy <- cmdscale(bray, k = 2, eig = TRUE, add = TRUE)$points
+plot(bray_xy, col = cols[as.character(group)], pch = 16,
+     xlab = "PCoA 1", ylab = "PCoA 2", main = "Bray–Curtis")
+legend("topright", legend = levels(group), col = cols, pch = 16, cex = 0.7)
+plot(vegan::envfit(bray_xy, relative[, top10, drop = FALSE],
+                   permutations = 0), add = TRUE)
+```
+
+**Interpretation:** This plot is generated from 24 depth-eligible samples per cohort. Bray–Curtis compares family proportions and lacks subcompositional coherence. The balanced display is exploratory and does not define the DA analysis sample set; positions alone do not establish an independent country effect. **Next:** examine the ratio-based sensitivity view.
+
+```{r aitchison-ordination}
+ait <- vegan::vegdist(X, method = "robust.aitchison")
+ait_xy <- cmdscale(ait, k = 2, eig = TRUE, add = TRUE)$points
+plot(ait_xy, col = cols[as.character(group)], pch = 16,
+     xlab = "PCoA 1", ylab = "PCoA 2", main = "Robust Aitchison")
+legend("topright", legend = levels(group), col = cols, pch = 16, cex = 0.7)
+plot(vegan::envfit(ait_xy, relative[, top10, drop = FALSE],
+                   permutations = 0), add = TRUE)
+```
+
+**Interpretation pending.** This compares family ratios; many zeros and the handling of sparse taxa influence the geometry. The displayed arrows use relative abundance as explanatory overlays.
+
+# 5. Marginal differential abundance across five cohorts
+
+## 5.1 Analysis set and estimand
+
+The primary question is whether the **distributions of observed family proportions** differ among the five selected cohorts. We analyse all depth-eligible samples, not the balanced ordination subset. A proportion is a family's retained count divided by that sample's total retained family counts (total sum scaling, TSS). It is not an absolute microbial concentration. We test families detected in at least five samples overall; this label-blind screen limits extremely sparse tests without claiming that rare families are unimportant.
+
+```{r da-input}
+da_depth <- colSums(assay(family_data, "counts"))
+da_data <- family_data[, da_depth >= 10000]
+da_counts <- assay(da_data, "counts")
+da_country <- factor(as.character(colData(da_data)$country))
+stopifnot(all(colSums(da_counts) >= 10000))
+da_relative <- sweep(da_counts, 2, colSums(da_counts), "/")
+da_keep <- rowSums(da_counts > 0) >= 5
+
+table(da_country)
+table(da_keep)
+```
+
+**Finding:** There are **261** eligible samples: Austria 50, India 53, Jordan 27, Malawi 107, and Tanzania 24. The 10,000-count threshold excludes 12 of 39 Jordanian and 36 of 60 Tanzanian samples after quality control, while all Austrian, Indian, and Malawian samples remain. The depth-eligible results thus represent a particularly selected subset in Jordan and Tanzania. The five-detection rule retains **97 families**. The extreme 28-count Jordanian sample was already removed and would also fail this threshold.
+
+## 5.2 Global tests: Kruskal–Wallis and BH FDR
+
+For each screened family, the null is equal **relative-abundance distributions** across the five cohorts. Kruskal–Wallis ranks the sample proportions, accommodating skewed data but yielding ties when many observations are zero. Benjamini–Hochberg (BH) adjustment is applied across the 97 tested families. A global result does not specify which pairs differ.
+
+```{r marginal-global}
+da_p <- vapply(which(da_keep), function(j) {
+  x <- da_relative[j, ]
+  if (length(unique(x)) < 2L) return(NA_real_)
+  stats::kruskal.test(x ~ da_country)$p.value
+}, numeric(1))
+
+da_result <- data.frame(
+  family = as.character(rowData(da_data)$family[da_keep]),
+  p_value = da_p,
+  fdr = p.adjust(da_p, method = "BH"),
+  prevalence = rowMeans(da_counts[da_keep, , drop = FALSE] > 0),
+  row.names = NULL
+)
+da_result <- da_result[order(da_result$fdr, da_result$p_value), ]
+
+c(tested = nrow(da_result), missing_p = sum(is.na(da_result$p_value)),
+  fdr_below_0.05 = sum(da_result$fdr < 0.05, na.rm = TRUE))
+head(da_result, 15)
+```
+
+**Finding:** **89 of 97** families pass BH FDR \< 0.05. Leading global associations include Yersiniaceae, Staphylococcaceae, and Bifidobacteriaceae. This high proportion shows broad differences among these selected cohorts, but does not demonstrate that 89 families would differ between countries independently of their projects. Neither the global p-value nor its rank gives the direction or practical size of a difference.
+
+## 5.3 All ten cohort pairs: Wilcoxon rank-sum tests
+
+Compare each of the 97 family proportions in each of the ten country–project cohort pairs. Apply BH correction across **all 970 pairwise tests**, not separately within each family or country pair. The Wilcoxon test targets a distributional/rank difference, not specifically a difference between medians. Summarize medians and detection alongside adjusted p-values. Ties are handled with the asymptotic test; a family constant in both cohorts is assigned p = 1.
+
+```{r marginal-pairwise}
+country_pairs <- combn(levels(da_country), 2, simplify = FALSE)
+
+pairwise_result <- do.call(rbind, lapply(which(da_keep), function(j) {
+  do.call(rbind, lapply(country_pairs, function(pair) {
+    x <- da_relative[j, da_country == pair[1]]
+    y <- da_relative[j, da_country == pair[2]]
+    p <- if (length(unique(c(x, y))) < 2L) 1 else
+      stats::wilcox.test(x, y, exact = FALSE)$p.value
+    data.frame(
+      family = as.character(rowData(da_data)$family[j]),
+      country_1 = pair[1], country_2 = pair[2],
+      median_1_percent = 100 * median(x),
+      median_2_percent = 100 * median(y),
+      detection_1_percent = 100 * mean(x > 0),
+      detection_2_percent = 100 * mean(y > 0),
+      p_value = p
+    )
+  }))
+}))
+rownames(pairwise_result) <- NULL
+pairwise_result$fdr <- p.adjust(pairwise_result$p_value, method = "BH")
+pairwise_result <- pairwise_result[order(pairwise_result$fdr), ]
+
+c(tests = nrow(pairwise_result),
+  fdr_below_0.05 = sum(pairwise_result$fdr < 0.05, na.rm = TRUE))
+head(pairwise_result, 10)
+```
+
+**Finding:** **492 of 970** pairwise tests pass BH FDR \< 0.05. For example, the median Bacteroidaceae proportion is 22.72% in Austria versus 0.16% in India. These are associations in the selected projects, and widespread significance is consistent with strong project-level differences as well as biological variation. The full Jordan-specific pair summaries are in Appendix A.
+
+# 6. Model-based differential abundance: ANCOM-BC2
+
+## 6.1 Motivation, input, and assumptions
+
+ANCOM-BC2 accepts the **raw count assay** in a `TreeSummarizedExperiment`, aggregates the filtered taxon rows to family, fits log-scale models, and estimates sample-specific bias terms. Its aim is an abundance effect after bias correction under its model assumptions; these estimates are **not observed relative-abundance percentages**, and the input count is not a measured absolute concentration. We chose it because sample-specific sampling and sequencing biases, differing library sizes, sparse counts, and pseudocount sensitivity matter here. A model does not itself verify the assumptions needed to identify an abundance effect from sequencing counts alone.
+
+Detection is particularly sparse: **61/97** screened families are absent from at least one cohort (44 absent in Tanzania and 36 in Jordan). An undetected family is not necessarily a structural biological zero, so `struc_zero = FALSE`. The model's pseudocount sensitivity analysis is enabled. Family-level aggregation and a large share of changing families may complicate bias estimation; we inspect model directions against observed proportions rather than assuming that a significant model output is validated by its q-value.
+
+```{r model-input}
+model_groups <- split(seq_len(ncol(da_data)), da_country)
+absent_by_country <- sapply(model_groups, function(i)
+  rowSums(da_counts[da_keep, i, drop = FALSE] > 0) == 0)
+colSums(absent_by_country)
+sum(rowSums(absent_by_country) > 0)
+
+abc_input <- analysis_data[valid_family, colnames(da_data)]
+stopifnot(inherits(abc_input, "TreeSummarizedExperiment"))
+stopifnot("counts" %in% SummarizedExperiment::assayNames(abc_input))
+stopifnot("family" %in% names(rowData(abc_input)))
+stopifnot(identical(colnames(abc_input), colnames(da_data)))
+stopifnot(isTRUE(all.equal(
+  colSums(assay(abc_input, "counts")),
+  colSums(assay(da_data, "counts"))
+)))
+```
+
+The equal sample totals check confirms the intended retained counts; it does not by itself prove every family's aggregation matches. The separately inspected Veillonellaceae counts matched across inputs. `assay_name = "counts"` selects the assay because **the object passed is the TreeSummarizedExperiment**; calling `assay()` for checks does not turn it into a matrix input. `prv_cut = 5/ncol(da_data)` parallels the five-detection screen, and `lib_cut = 10000` mirrors the sample depth restriction.
+
+## 6.2 Global model test
+
+```{r ancom-global}
+set.seed(42)
+abc_fit <- ANCOMBC::ancombc2(
+  data = abc_input, assay_name = "counts", tax_level = "family",
+  fix_formula = "country", p_adj_method = "BH",
+  prv_cut = 5 / ncol(da_data), lib_cut = 10000,
+  group = "country", struc_zero = FALSE, pseudo_sens = TRUE,
+  iter_control = list(tol = 1e-5, max_iter = 100, verbose = FALSE),
+  alpha = 0.05, global = TRUE, pairwise = FALSE,
+  n_cl = 1, verbose = FALSE
+)
+abc_global <- abc_fit$res_global
+c(tested = nrow(abc_global),
+  significant = sum(abc_global$diff_abn, na.rm = TRUE),
+  sensitivity_robust = sum(abc_global$diff_robust_abn, na.rm = TRUE))
+head(abc_global[order(abc_global$q_val),
+                c("taxon", "q_val", "diff_abn", "passed_ss",
+                  "diff_robust_abn")], 15)
+```
+
+**Finding:** The model returned results for **97 families**. **82** passed its global adjusted-p-value threshold, and **79** were also robust to its pseudocount sensitivity criterion. Bacteroidaceae, Enterobacteriaceae, Lachnospiraceae, Ruminococcaceae, and Prevotellaceae feature among its leading global associations. The test says that at least one selected cohort differs on the model's scale; it does not establish a causal or project-independent country effect.
+
+# 7. Agreement across the two global analyses
+
+```{r global-method-agreement}
+method_compare <- merge(
+  da_result[, c("family", "fdr")],
+  abc_global[, c("taxon", "q_val", "diff_robust_abn")],
+  by.x = "family", by.y = "taxon"
+)
+stopifnot(nrow(method_compare) == 97)
+table(marginal = method_compare$fdr < 0.05,
+      ancombc2_robust = method_compare$diff_robust_abn)
+subset(method_compare, (fdr < 0.05) != diff_robust_abn,
+       select = c(family, fdr, q_val, diff_robust_abn))
+```
+
+**Finding:** Both analyses flag **76 families**, and neither flags **5**. The marginal analysis alone flags **13**; robust ANCOM-BC2 alone flags **3**. Agreement on a global significance decision is not agreement about a particular pairwise direction or about the underlying estimand. The Jordan-specific Dunnett analysis and an example where model and observed directions conflict are documented in Appendix A.
+
+# 8. Discussion and limitations
+
+## 8.1 Answer to the research question
+
+Family-level profiles and relative-abundance distributions differ substantially among the **five selected country–project cohorts**. The global TSS/Kruskal–Wallis screen finds 89/97 families with BH-adjusted p \< 0.05, and 492/970 all-pairs Wilcoxon tests pass BH adjustment. For example, Austria has a much higher median Bacteroidaceae proportion than India (22.72% versus 0.16%); India has much more Enterobacteriaceae by median than Jordan (67.49% versus 1.23%); and Malawi and Tanzania have much more Prevotellaceae by median than Jordan (28.98% and 73.66% versus 0.35%). These describe the observed project-cohort profiles, with Jordan-specific details in Appendix A. ANCOM-BC2 also finds widespread global differences (79/97 robust), but its bias-corrected effects target another scale and should not be substituted for observed proportions. Statistical significance alone does not quantify the size or biological importance of a difference.
+
+## 8.2 Sampling, independence, and source projects
+
+We restricted the compendium to projects intended to represent independent participants and selected projects of roughly comparable available sample numbers. The larger compendium includes repeated sampling schemes; resolving baseline samples and patient linkage in all candidate projects is beyond this analysis. Ultimately each selected country is represented by **one project**, so a statistical model cannot separately adjust for project and estimate a country effect. Recruitment, specimen characteristics, DNA extraction, sequencing protocols, and other unmeasured differences may contribute to every reported contrast. The safest inference is about these particular cohorts, not national populations or geography in isolation.
+
+## 8.3 Depth, sparsity, and transformations
+
+Sample counts were filtered for family assignment, then the DA sample set required at least 10,000 retained family counts. This removes a large share of Jordanian and Tanzanian samples, potentially changing which participants are represented. Even after filtering, median depths differ sharply: Austria 138,874; India 259,308; Jordan 14,253; Malawi 1,564,154; Tanzania 10,761 (DA-eligible samples). The 28-count Jordanian run was excluded for extremely inadequate usable depth; three other low-richness flags were kept because they were not shown to be technical failures. The TSS marginal analysis compares within-sample **proportions** and is relatively direct, but family proportions sum to one, so an increase in one family can induce decreases in others. Zeros produce ties and may reflect incomplete detection. Rarefaction was used to assess alpha-diversity sensitivity, **not** to create the DA input.
+
+## 8.4 What ANCOM-BC2 corrected, and what remains uncertain
+
+ANCOM-BC2 uses counts and estimates sample-specific bias and taxon effects; `pseudo_sens = TRUE` assesses sensitivity to handling zeros. For Veillonellaceae, the model robustly estimates Jordan below India and Malawi, whereas observed medians are **3.99% Jordan**, **1.48% India**, and **3.75% Malawi**. India's lower proportion and Malawi's near-equal proportion do not imply smaller counts: median Veillonellaceae counts are **635, 3,635, and 48,687** for Jordan, India, and Malawi, respectively. Their median retained depths are **14,253, 259,308, and 1,564,154**. The discrepancy begins in the model's bias-corrected log values, whose means are Jordan −0.10, India 1.66, and Malawi 4.12. Median estimated log sample fractions vary across cohorts: Austria −1.89, India −1.90, Jordan −2.17, Malawi −1.72, and Tanzania −2.23. Their between-cohort differences are modest compared with the enormous differences in read depth. This explains the *mechanics* of the count-versus-proportion reversal but cannot validate the model's correction or identify absolute microbial load. The model's 79 robust global calls out of 97 also warrant caution about its reliance on a credible bias reference. We report the ANCOM-BC2 results as model-dependent sensitivity findings and withhold a biological depletion claim for Veillonellaceae.
+
+## 8.5 Other methods and scope
+
+A separate CLR analysis would compare log ratios relative to a within-sample geometric mean, but the many zeros require an explicit replacement or imputation rule, and results could depend on that rule. **LinDA** models CLR values and estimates compositional bias from the cross-family coefficient distribution; a widespread signal makes its reference assumption harder to defend here. **radEmu** provides effects relative to a median-taxon effect and thus answers a different, relative question. **edgeR/DESeq2** require negative-binomial assumptions and sample-size normalizations that are not established for these sparse family counts. None of these methods removes the perfect country–project confounding or directly measures absolute microbial load. The primary evidence in this report is therefore the TSS-based distributional comparisons, with ANCOM-BC2 shown explicitly as a conditional, potentially discordant model-based analysis.
+
+# Appendix A. Focused Jordanian cohort analysis
+
+These supplementary comparisons describe the Jordanian cohort within the same depth-eligible dataset. They are separated from the main five-cohort results so that the primary research question remains the comparison across all five cohorts.
+
+## A.1 Jordan's family profile
+
+```{r appendix-jordan-profile}
+jordan_cols <- da_country == "jordan"
+jordan_mean <- rowMeans(da_relative[, jordan_cols, drop = FALSE])
+jordan_top10 <- head(order(jordan_mean, decreasing = TRUE), 10)
+family_names <- as.character(rowData(da_data)$family)
+data.frame(
+  family = family_names[jordan_top10],
+  mean_percent = round(100 * jordan_mean[jordan_top10], 2),
+  median_percent = round(100 * apply(da_relative[jordan_top10, jordan_cols,
+                                                drop = FALSE], 1, median), 2),
+  detected = rowSums(da_counts[jordan_top10, jordan_cols,
+                               drop = FALSE] > 0),
+  row.names = NULL
+)
+```
+
+**Interpretation:** In the original retained-cohort profile, Jordan had high mean Lachnospiraceae (30.9%) and Ruminococcaceae (17.6%), with medians 26.5% and 15.6%. This chunk uses only the 27 depth-eligible samples, so use its re-computed output for any numerical claim about the DA subset. Neither profile is representative of Jordan's general population.
+
+## A.2 Marginal pairwise Jordan contrasts
+
+These are the **four Jordan-involving pairs** taken from the same all-pairs family of 970 tests; their FDR values are not recalculated over a smaller subset.
+
+```{r appendix-jordan-marginal}
+marginal_jordan <- subset(pairwise_result,
+                          country_1 == "jordan" | country_2 == "jordan")
+marginal_jordan$other_country <- ifelse(
+  marginal_jordan$country_1 == "jordan",
+  marginal_jordan$country_2, marginal_jordan$country_1
+)
+tapply(marginal_jordan$fdr < 0.05, marginal_jordan$other_country, sum)
+print(head(marginal_jordan[order(marginal_jordan$fdr),
+        c("family", "country_1", "country_2", "median_1_percent",
+          "median_2_percent", "detection_1_percent",
+          "detection_2_percent", "fdr")], 15), row.names = FALSE)
+```
+
+**Finding:** At BH FDR \< 0.05, Jordan has **32** family contrasts with Austria, **44** with India, **46** with Malawi, and **33** with Tanzania. For example, Bifidobacteriaceae was detected in every eligible Jordanian sample but 12.1% of Malawi's. Detection differences and proportions must be shown together, particularly for sparse families. The ranking of significant families is descriptive, not a proof of national specificity.
+
+## A.3 ANCOM-BC2 Dunnett comparisons using Jordan as reference
+
+This reruns the same model input and parameters with Jordan as the reference and requests Dunnett-type comparisons against the other four cohorts. ANCOM-BC2 returns each coefficient as **other cohort minus Jordan** on the natural-log bias-corrected scale. We reverse only the displayed coefficient sign; q-values and robustness flags are unchanged. The Dunnett adjustment is a different testing family from the all-ten-pair marginal BH results and should not be numerically equated to them.
+
+```{r appendix-jordan-dunnett}
+abc_jordan_input <- abc_input
+colData(abc_jordan_input)$country <- stats::relevel(
+  factor(as.character(colData(abc_jordan_input)$country)), ref = "jordan"
+)
+set.seed(42)
+abc_jordan_fit <- ANCOMBC::ancombc2(
+  data = abc_jordan_input, assay_name = "counts", tax_level = "family",
+  fix_formula = "country", p_adj_method = "BH",
+  prv_cut = 5 / ncol(da_data), lib_cut = 10000,
+  group = "country", struc_zero = FALSE, pseudo_sens = TRUE,
+  iter_control = list(tol = 1e-5, max_iter = 100, verbose = FALSE),
+  alpha = 0.05, global = TRUE, dunnet = TRUE, pairwise = FALSE,
+  n_cl = 1, verbose = FALSE
+)
+dunn <- abc_jordan_fit$res_dunn
+other_countries <- setdiff(levels(colData(abc_jordan_input)$country), "jordan")
+jordan_model_pairs <- do.call(rbind, lapply(other_countries, function(ct) {
+  suffix <- paste0("country", ct)
+  data.frame(
+    family = dunn$taxon,
+    comparison = paste("Jordan vs", ct),
+    lfc_jordan_minus_other = -dunn[[paste0("lfc_", suffix)]],
+    q_value = dunn[[paste0("q_", suffix)]],
+    significant = dunn[[paste0("diff_", suffix)]],
+    robust_significant = dunn[[paste0("diff_robust_", suffix)]]
+  )
+}))
+rownames(jordan_model_pairs) <- NULL
+jordan_robust <- subset(jordan_model_pairs,
+                         !is.na(robust_significant) & robust_significant)
+jordan_robust <- jordan_robust[order(jordan_robust$q_value,
+                                    jordan_robust$family,
+                                    jordan_robust$comparison), ]
+table(jordan_robust$comparison)
+head(jordan_robust, 20)
+```
+
+**Finding:** Robust model contrasts number **20 versus Austria, 19 versus India, 28 versus Malawi, and 10 versus Tanzania**. The five lowest q-value contrast *rows* concern Prevotellaceae (Jordan vs Malawi), Erysipelatoclostridiaceae (vs Malawi), Streptococcaceae (vs Malawi), Enterobacteriaceae (vs India), and Veillonellaceae (vs Malawi). These are a contrast ranking, not a claim that the five families are the most biologically important. A comparison that is not significant does not establish equality.
+
+## A.4 Inspect model directions against observed proportions
+
+```{r appendix-jordan-five-families}
+top_five <- unique(head(jordan_robust$family, 5))
+focus_idx <- match(top_five, as.character(rowData(da_data)$family))
+stopifnot(!anyNA(focus_idx))
+by_country_da <- split(seq_len(ncol(da_counts)), da_country)
+median_focus <- sapply(by_country_da, function(i)
+  apply(da_relative[focus_idx, i, drop = FALSE], 1, median) * 100)
+detected_focus <- sapply(by_country_da, function(i)
+  rowMeans(da_counts[focus_idx, i, drop = FALSE] > 0) * 100)
+rownames(median_focus) <- rownames(detected_focus) <- top_five
+round(median_focus, 2)
+round(detected_focus, 1)
+jordan_model_pairs[jordan_model_pairs$family %in% top_five, ]
+```
+
+**Finding:** The median proportions for Prevotellaceae (Jordan 0.35%; Malawi 28.98%; Tanzania 73.66%), Streptococcaceae (Jordan 0.77%; Malawi 1.61%; Tanzania 0.03%), and Enterobacteriaceae (Jordan 1.23%; India 67.49%; Tanzania 0%) align with their leading model directions. Veillonellaceae differs: Jordan's median **3.99%** exceeds India's **1.48%** and is close to Malawi's **3.75%**, yet the robust model estimates Jordan lower than both. Median percentages should not be described as bias-corrected model effects.
+
+```{r appendix-jordan-veillonellaceae-diagnostic}
+v_family <- "Veillonellaceae"
+v_idx <- match(v_family, as.character(rowData(da_data)$family))
+stopifnot(!is.na(v_idx))
+v_counts <- da_counts[v_idx, ]
+v_percent <- 100 * da_relative[v_idx, ]
+depth <- colSums(da_counts)
+round(t(sapply(by_country_da, function(i) {
+  x <- v_percent[i]
+  c(mean_percent = mean(x), q25_percent = unname(quantile(x, .25)),
+    median_percent = median(x), q75_percent = unname(quantile(x, .75)),
+    median_counts = median(v_counts[i]), median_depth = median(depth[i]))
+})), 2)
+
+v_abc_rows <- as.character(rowData(abc_jordan_input)$family) == v_family
+v_abc <- colSums(assay(abc_jordan_input, "counts")[v_abc_rows,
+                                                  , drop = FALSE])
+all.equal(unname(v_counts), unname(v_abc[colnames(da_data)]))
+```
+
+**Finding:** The Veillonellaceae family counts match the ANCOM-BC2 input. Its observed proportions are higher in Jordan than India across the reported quartiles (Jordan 1.96%, 3.99%, 9.61% versus India 0.78%, 1.48%, 3.11%). Jordan and Malawi have similar means (6.32% versus 6.45%) and medians (3.99% versus 3.75%). Median retained counts are Jordan 635, India 3,635, Malawi 48,687 because their sample depths differ greatly. The model's reversal is therefore not a mismatch in which counts were supplied.
+
+```{r appendix-jordan-bias-diagnostic}
+bc <- abc_jordan_fit$bias_correct_log_table
+sample_ids <- intersect(colnames(bc), colnames(abc_jordan_input))
+bc_country <- as.character(colData(abc_jordan_input)$country)[
+  match(sample_ids, colnames(abc_jordan_input))]
+v_bc <- as.numeric(bc["Veillonellaceae", sample_ids])
+round(t(sapply(split(v_bc, bc_country), function(x)
+  c(nonmissing = sum(!is.na(x)), mean = mean(x, na.rm = TRUE),
+    median = median(x, na.rm = TRUE)))), 2)
+
+sf <- abc_jordan_fit$samp_frac
+sf_ids <- colnames(abc_jordan_fit$feature_table)
+stopifnot(length(sf) == length(sf_ids))
+if (is.null(names(sf))) names(sf) <- sf_ids
+sf <- sf[sf_ids]
+sf_country <- as.character(colData(abc_jordan_input)$country)[
+  match(sf_ids, colnames(abc_jordan_input))]
+round(t(sapply(split(sf, sf_country), function(x)
+  c(median = median(x, na.rm = TRUE),
+    q25 = unname(quantile(x, .25, na.rm = TRUE)),
+    q75 = unname(quantile(x, .75, na.rm = TRUE))))), 2)
+```
+
+**Finding:** Mean model-corrected Veillonellaceae log values are **−0.10 Jordan, 1.66 India, 4.12 Malawi**. Median estimated log sample fractions are **−2.17 Jordan, −1.90 India, −1.72 Malawi**; they differ modestly relative to the \~18-fold and \~110-fold median depth contrasts. The correction yields model directions that disagree with the observed Jordan–India percentages and with the similar Jordan–Malawi percentages. These diagnostics identify the stage of the reversal, but do not validate or invalidate the unobserved absolute-abundance target. No biological depletion claim is made from the model here.
+
+## A.5 RCM sensitivity analysis
+
+We fitted an unconstrained row–column model (RCM) to the raw family counts in the balanced ordination subset. This was an exploratory count-based sensitivity analysis alongside the Bray–Curtis and robust Aitchison ordinations.
+
+```{r appendix-rcm-fit, eval=FALSE}
+rcm_fit_retry <- RCM::RCM(
+  X, k = 2,
+  maxItOut = 2000L,
+  verbose = TRUE
+)
+
+dim(rcm_fit_retry$X)
+setdiff(colnames(X), colnames(rcm_fit_retry$X))
+
+plot(rcm_fit_retry, plotType = c("samples", "species"),
+     samColour = as.character(group), colLegend = "Country",
+     taxNum = 10, axesFixed = TRUE)
+```
+
+```{r appendix-rcm-diagnostics, eval=FALSE}
+plot(rcm_fit_retry, plotType = "samples",
+     samColour = "Deviance", samSize = 2.5)
+
+plot(rcm_fit_retry, plotType = "samples",
+     inflVar = "psi", samSize = 2.5)
+```
+
+**Finding.** RCM retained 120 samples and 70 families after trimming 12 additional families. The first dimension settled, but the second did not converge after 2,000 iterations. Its psi estimate repeatedly cycled between similar values. Convergence of the row scores within individual iterations did not resolve this failure of the full fit.
+
+**Interpretation.** The two-dimensional sample positions, family arrows, deviance plot, and influence plot are diagnostic outputs from a non-converged model. We do not interpret them as evidence of country separation or family associations. The cycling suggests that increasing the iteration limit alone is unlikely to resolve the problem; the output does not establish which feature of the data caused it. Bray–Curtis remains the primary ordination, with robust Aitchison as the sensitivity view.
+
+# References
+
+Abdill, R. J., et al. (2023). *Integration of 168,000 samples reveals global patterns of the human gut microbiome*. bioRxiv. <https://doi.org/10.1101/2023.10.11.560955>.
+
+Lin, H., and Peddada, S. D. (2024). *Multigroup analysis of compositions of microbiomes with covariate adjustments and repeated measures*. Nature Methods 21, 83–91.
+
+Zhou, H., He, K., Chen, J., and Zhang, X. (2022). *LinDA: linear models for differential abundance analysis of microbiome compositional data*. Genome Biology 23, 95.
+
+Thas, O. (2025–2026). *Differential Abundance Analysis*. Course slides, Lecture 3.
